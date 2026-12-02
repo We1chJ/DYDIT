@@ -197,3 +197,54 @@ create index if not exists tasks_user_sort_idx
 -- ---------------------------------------------------------------------------
 alter table dydit.settings
   add column if not exists review_seen_week text;
+
+-- ---------------------------------------------------------------------------
+-- tags — labels for sorting tasks into groups you can filter by
+--
+-- Many per task, through task_tags. Names are stored already normalised
+-- (lowercase, one word — see lib/tags.ts), so the plain unique index is also a
+-- case-insensitive one and "@Work" and "@work" can never become two tags.
+--
+-- Unlike tasks and goals, a tag is hard-deleted: it carries no history, and
+-- removing it should simply take the label off every task. task_tags cascades.
+--
+-- task_tags carries user_id so RLS can check it without a join, and its policy
+-- also insists the task and the tag are both yours — the foreign keys alone
+-- would let a row point at someone else's.
+-- ---------------------------------------------------------------------------
+create table if not exists dydit.tags (
+  id         uuid primary key default gen_random_uuid(),
+  user_id    uuid not null references auth.users on delete cascade,
+  name       text not null check (length(name) between 1 and 30),
+  created_at timestamptz not null default now(),
+  unique (user_id, name)
+);
+
+create table if not exists dydit.task_tags (
+  task_id    uuid not null references dydit.tasks on delete cascade,
+  tag_id     uuid not null references dydit.tags on delete cascade,
+  user_id    uuid not null references auth.users on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (task_id, tag_id)
+);
+
+create index if not exists task_tags_tag_idx on dydit.task_tags (tag_id);
+
+alter table dydit.tags      enable row level security;
+alter table dydit.task_tags enable row level security;
+
+drop policy if exists "own tags" on dydit.tags;
+create policy "own tags" on dydit.tags
+  for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists "own task_tags" on dydit.task_tags;
+create policy "own task_tags" on dydit.task_tags
+  for all
+  using (auth.uid() = user_id)
+  with check (
+    auth.uid() = user_id
+    and exists (select 1 from dydit.tasks t where t.id = task_id and t.user_id = auth.uid())
+    and exists (select 1 from dydit.tags g where g.id = tag_id and g.user_id = auth.uid())
+  );

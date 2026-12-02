@@ -4,8 +4,9 @@ import { useRef, useState } from "react";
 import { ClockIcon, XIcon } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { GoalChips } from "@/components/goal-chips";
+import { TagPicker } from "@/components/tag-picker";
 import { TaskTimes } from "@/components/task-times";
-import type { Goal } from "@/lib/types";
+import type { Goal, Tag } from "@/lib/types";
 
 type TaskRowProps = {
   title: string;
@@ -33,6 +34,10 @@ type TaskRowProps = {
   recurring?: boolean;
   /** The goal this feeds, if any. */
   goalId?: string | null;
+  /** Every tag there is, for the picker. */
+  tags: Tag[];
+  /** The ones on this task. */
+  tagIds: string[];
   /** Every timed tick of this task, as minutes since local midnight. */
   minutes: number[];
   /** The drag grip, already wired by the list. Null when the row can't move. */
@@ -42,6 +47,8 @@ type TaskRowProps = {
   onToggle: (next: boolean) => void;
   onRename: (title: string) => void;
   onSetGoal: (goalId: string | null) => void;
+  onToggleTag: (tagId: string) => void;
+  onCreateTag: (name: string) => void;
   onRemove: () => void;
 };
 
@@ -50,7 +57,7 @@ type TaskRowProps = {
  * it lives in the row's own trailing space rather than a dialog, so the thing
  * you are about to remove stays on screen and in place while you decide.
  */
-type Panel = "none" | "goal" | "times" | "remove";
+type Panel = "none" | "goal" | "tags" | "times" | "remove";
 
 export function TaskRow({
   title,
@@ -61,12 +68,16 @@ export function TaskRow({
   goals,
   recurring = true,
   goalId = null,
+  tags,
+  tagIds,
   minutes,
   handle = null,
   dragging = false,
   onToggle,
   onRename,
   onSetGoal,
+  onToggleTag,
+  onCreateTag,
   onRemove,
 }: TaskRowProps) {
   const [panel, setPanel] = useState<Panel>("none");
@@ -76,6 +87,7 @@ export function TaskRow({
 
   const goalIndex = goals.findIndex((g) => g.id === goalId);
   const goal = goalIndex === -1 ? null : goals[goalIndex];
+  const onTask = tags.filter((t) => tagIds.includes(t.id));
 
   function openEditor() {
     if (pending) return;
@@ -189,6 +201,37 @@ export function TaskRow({
                 {goal ? goal.title : "Link goal"}
               </button>
             ) : null}
+
+            {/*
+              The tags themselves are the button: clicking any of them opens
+              the picker. With none on, a faint "+ tag" shows on hover instead.
+            */}
+            <button
+              type="button"
+              onClick={() => setPanel((p) => (p === "tags" ? "none" : "tags"))}
+              disabled={pending}
+              aria-expanded={panel === "tags"}
+              aria-label={
+                onTask.length
+                  ? `${title} — tagged ${onTask.map((t) => t.name).join(", ")}`
+                  : `Tag ${title}`
+              }
+              title={onTask.length ? "Click to change tags" : "Add a tag"}
+              className={`flex shrink-0 items-center gap-1 rounded px-1 text-[11.5px] text-faint transition-colors hover:bg-[var(--hover)] hover:text-muted-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                onTask.length ? "" : "opacity-0 group-hover:opacity-100"
+              }`}
+            >
+              {onTask.length
+                ? onTask.map((t) => (
+                    <span
+                      key={t.id}
+                      className="rounded-full bg-muted px-1.5 py-px text-muted-foreground"
+                    >
+                      {t.name}
+                    </span>
+                  ))
+                : "+ tag"}
+            </button>
           </span>
         )}
 
@@ -250,6 +293,17 @@ export function TaskRow({
       {panel === "goal" ? (
         <div className="px-2 pb-1.5 pl-15">
           <GoalChips goals={goals} selected={goalId} onSelect={pickGoal} />
+        </div>
+      ) : null}
+
+      {panel === "tags" ? (
+        <div className="px-2 pb-1.5 pl-15">
+          <TagPicker
+            tags={tags}
+            selected={tagIds}
+            onToggle={onToggleTag}
+            onCreate={onCreateTag}
+          />
         </div>
       ) : null}
 

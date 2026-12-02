@@ -19,7 +19,7 @@ function eq(label: string, actual: unknown, expected: unknown) {
 const task = (
   id: string, cadence: Task["cadence"], created: string, goal_id: string | null = null,
   sort_order: number | null = null,
-): Task => ({ id, title: id, cadence, goal_id, sort_order, archived_at: null, created_at: created });
+): Task => ({ id, title: id, cadence, goal_id, tag_ids: [], sort_order, archived_at: null, created_at: created });
 const comp = (
   task_id: string, period_key: string, completed_on: string, completed_minute: number | null = null,
 ): Completion =>

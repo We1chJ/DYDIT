@@ -3,12 +3,17 @@
 import { useRef, useState } from "react";
 import { PlusIcon } from "lucide-react";
 import { GoalChips } from "@/components/goal-chips";
-import type { Goal } from "@/lib/types";
+import { parseTagTokens } from "@/lib/tags";
+import type { Goal, Tag } from "@/lib/types";
 
 type AddTaskProps = {
-  onAdd: (title: string, goalId: string | null) => void;
+  /** tagNames are the "@word"s typed into the title, new ones included. */
+  onAdd: (title: string, goalId: string | null, tagNames: string[]) => void;
   placeholder: string;
   goals: Goal[];
+  tags: Tag[];
+  /** The tag being filtered on. A new task gets it too, or it would vanish. */
+  filterTag: Tag | null;
 };
 
 const GOAL_REF = /^(.*?)\s*#(\d+)\s*$/;
@@ -45,22 +50,27 @@ function parseGoalRef(value: string, goals: Goal[]) {
  * focus out of the input, and the blur would commit the draft before you had
  * chosen anything. GoalChips suppresses mousedown instead, so the caret stays.
  */
-export function AddTask({ onAdd, placeholder, goals }: AddTaskProps) {
+export function AddTask({ onAdd, placeholder, goals, tags, filterTag }: AddTaskProps) {
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [goalId, setGoalId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const ref = parseGoalRef(value, goals);
+  // Tags come off first, so "Read #2 @health" still ends in its goal number.
+  const tagged = parseTagTokens(value);
+  const ref = parseGoalRef(tagged.title, goals);
+  const tagNames = [
+    ...(filterTag && !tagged.names.includes(filterTag.name) ? [filterTag.name] : []),
+    ...tagged.names,
+  ];
   // A typed "#2" wins over the chips, since it is the more recent instruction.
   const effectiveGoalId = ref ? ref.goal.id : goalId;
 
   function commit() {
-    const parsed = parseGoalRef(value, goals);
-    const trimmed = parsed ? parsed.title : value.trim();
+    const trimmed = ref ? ref.title : tagged.title;
     if (!trimmed) return;
 
-    onAdd(trimmed, parsed ? parsed.goal.id : goalId);
+    onAdd(trimmed, ref ? ref.goal.id : goalId, tagNames);
     setValue("");
     inputRef.current?.focus();
   }
@@ -68,7 +78,7 @@ export function AddTask({ onAdd, placeholder, goals }: AddTaskProps) {
   // Clicking a chip supersedes a number already typed, so the "#2" comes back
   // out of the field — otherwise the row would show two conflicting answers.
   function selectGoal(id: string | null) {
-    if (ref) setValue(ref.title);
+    if (ref) setValue(value.replace(/\s*#\d+(?=(\s+@\S+)*\s*$)/, ""));
     setGoalId(id);
   }
 
@@ -116,6 +126,20 @@ export function AddTask({ onAdd, placeholder, goals }: AddTaskProps) {
           className="min-w-0 flex-1 bg-transparent text-[14.5px] text-foreground placeholder:text-faint focus:outline-none"
         />
       </div>
+
+      {/* Says which tags the task will get, so "@word" is never silent either. */}
+      <p className="mt-1 pl-6 text-[11px] text-faint">
+        {tagNames.length > 0 ? (
+          <span className="text-primary">
+            tagged{" "}
+            {tagNames
+              .map((n) => (tags.some((t) => t.name === n) ? n : `${n} (new)`))
+              .join(", ")}
+          </span>
+        ) : (
+          "Add @tags anywhere in the title."
+        )}
+      </p>
 
       {goals.length > 0 ? (
         <div className="mt-1.5 space-y-1 pl-6">

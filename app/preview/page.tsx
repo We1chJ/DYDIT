@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { Dashboard } from "@/components/dashboard";
-import { DEFAULT_SETTINGS, type Completion, type Goal, type Task } from "@/lib/types";
+import { DEFAULT_SETTINGS, type Completion, type Goal, type Tag, type Task } from "@/lib/types";
 
 function seeded(n: number) {
   const x = Math.sin(n * 12.9898) * 43758.5453;
@@ -20,6 +20,22 @@ const goals: Goal[] = [
   archived_at: null,
   created_at: start.toISOString(),
 }));
+
+const tags: Tag[] = [
+  ["tg1", "health"],
+  ["tg2", "home"],
+  ["tg3", "study"],
+].map(([id, name]) => ({ id, name, created_at: start.toISOString() }));
+
+const tagsFor: Record<string, string[]> = {
+  "Anki, 20 cards": ["tg3"],
+  "Easy run": ["tg1"],
+  "Long run": ["tg1"],
+  "Grammar lesson": ["tg3"],
+  "Deep clean the kitchen": ["tg2"],
+  "Book the dentist": ["tg1"],
+  "Reply to the landlord": ["tg2"],
+};
 
 const tasks: Task[] = (
   [
@@ -41,6 +57,7 @@ const tasks: Task[] = (
   title,
   cadence,
   goal_id,
+  tag_ids: tagsFor[title] ?? [],
   // Numbered straight down the fixture, which is the order it is written in.
   sort_order: i + 1,
   archived_at: null,
@@ -148,6 +165,7 @@ export default function PreviewPage() {
       tasks={tasks}
       completions={completions}
       goals={goals}
+      tags={tags}
       settings={DEFAULT_SETTINGS}
       email="preview@local"
     />

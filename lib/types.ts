@@ -18,11 +18,26 @@ export type Task = {
   /** Optional edge to a Goal. Null means the task stands on its own. */
   goal_id: string | null;
   /**
+   * The tags on this task, by id. Stored in task_tags and flattened onto the
+   * task when read, so a filter or an optimistic edit is just an array.
+   */
+  tag_ids: string[];
+  /**
    * Where the task sits in its list, as a fractional index — see lib/order.ts.
    * Null only for rows written before the column existed; those sort last.
    */
   sort_order: number | null;
   archived_at: string | null;
+  created_at: string;
+};
+
+/**
+ * A label for grouping tasks across lists. Many per task. The name is always
+ * in the normalised form from lib/tags.ts.
+ */
+export type Tag = {
+  id: string;
+  name: string;
   created_at: string;
 };
 

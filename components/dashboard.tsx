@@ -12,17 +12,21 @@ import {
 import { useRouter } from "next/navigation";
 import {
   addGoal,
+  addTag,
   addTask,
   moveTask,
   removeGoal,
+  removeTag,
   removeTask,
   renameGoal,
+  renameTag,
   markReviewSeen,
   saveDayStart,
   saveTimezone,
   renameTask,
   setDone,
   setTaskGoal,
+  setTaskTags,
 } from "@/app/actions";
 import { AddTask } from "@/components/add-task";
 import { FocusCard } from "@/components/focus-card";
@@ -32,6 +36,7 @@ import { Logo } from "@/components/logo";
 import { ReviewBanner } from "@/components/review-banner";
 import { SortableList } from "@/components/sortable-list";
 import { StatStrip } from "@/components/stat-strip";
+import { TagBar } from "@/components/tag-bar";
 import { TaskRow } from "@/components/task-row";
 import { TaskTabs, type TabMeta } from "@/components/task-tabs";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -76,6 +81,7 @@ import {
   type Completion,
   type Goal,
   type Settings,
+  type Tag,
   type Task,
 } from "@/lib/types";
 
@@ -103,9 +109,12 @@ type DashboardProps = {
   tasks: Task[];
   completions: Completion[];
   goals: Goal[];
+  tags: Tag[];
   settings: Settings;
   email: string;
 };
+
+const byName = (a: Tag, b: Tag) => a.name.localeCompare(b.name);
 
 function verdict(done: number, total: number) {
   if (total === 0) {
@@ -133,6 +142,7 @@ export function Dashboard({
   tasks,
   completions,
   goals,
+  tags,
   settings,
   email,
 }: DashboardProps) {
@@ -184,6 +194,20 @@ export function Dashboard({
     setSeenGoals(goals);
     setLocalGoals(goals);
   }
+  const [localTags, setLocalTags] = useState(tags);
+  const [seenTags, setSeenTags] = useState(tags);
+  if (seenTags !== tags) {
+    setSeenTags(tags);
+    setLocalTags(tags);
+  }
+
+  /*
+   * The tag every list is narrowed to, or null for everything. Only the lists
+   * listen to it: the charts, focus card and goals keep counting the whole day,
+   * since a filter is a way of looking, not a change to what you did.
+   */
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const filterTag = localTags.find((t) => t.id === tagFilter) ?? null;
 
   const [error, setError] = useState<string | null>(null);
   const [, startTransition] = useTransition();
@@ -382,9 +406,49 @@ export function Dashboard({
     });
   }
 
-  function handleAdd(cadence: Cadence, title: string, goalId: string | null) {
+  /**
+   * Turns tag names into ids, making any that don't exist yet.
+   *
+   * New tags appear locally at once under ids decided here, like every other
+   * row; `save` writes them and has to finish before anything that points at
+   * them is written, and `undo` takes them back out if it fails.
+   */
+  function resolveTags(names: string[]) {
+    const created: Tag[] = [];
+    const ids = names.map((name) => {
+      const existing =
+        localTags.find((t) => t.name === name) ?? created.find((t) => t.name === name);
+      if (existing) return existing.id;
+      const tag: Tag = { id: newId(), name, created_at: new Date().toISOString() };
+      created.push(tag);
+      return tag.id;
+    });
+    if (created.length) setLocalTags((prev) => [...prev, ...created].sort(byName));
+
+    return {
+      ids,
+      save: async () => {
+        for (const tag of created) {
+          const res = await addTag(tag.id, tag.name);
+          if (res.error) throw new Error(res.error);
+        }
+      },
+      undo: () => {
+        const gone = new Set(created.map((t) => t.id));
+        setLocalTags((prev) => prev.filter((t) => !gone.has(t.id)));
+      },
+    };
+  }
+
+  function handleAdd(
+    cadence: Cadence,
+    title: string,
+    goalId: string | null,
+    tagNames: string[] = [],
+  ) {
     if (!TAB_BY_CADENCE.has(cadence)) return;
     bumpChanges();
+    const resolved = resolveTags(tagNames);
 
     // A new task lands at the foot of its own list, which the browser can work
     // out from what is already on screen without asking the server first.
@@ -404,22 +468,120 @@ export function Dashboard({
       title,
       cadence,
       goal_id: goalId,
+      tag_ids: resolved.ids,
       sort_order: order,
       archived_at: null,
       created_at: new Date().toISOString(),
     };
     setLocalTasks((prev) => [...prev, optimistic]);
 
+    const undo = () => {
+      setLocalTasks((prev) => prev.filter((t) => t.id !== optimistic.id));
+      resolved.undo();
+    };
+
     startTransition(async () => {
       try {
-        const res = await addTask(optimistic.id, cadence, title, goalId, order);
+        await resolved.save();
+        const res = await addTask(optimistic.id, cadence, title, goalId, order, resolved.ids);
         if (res.error) {
           setError(res.error);
-          setLocalTasks((prev) => prev.filter((t) => t.id !== optimistic.id));
+          undo();
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Couldn't add that.");
-        setLocalTasks((prev) => prev.filter((t) => t.id !== optimistic.id));
+        undo();
+      }
+    });
+  }
+
+  /**
+   * Sets a task's tags to exactly `tagIds`, plus any brand-new `newNames`.
+   * The picker sends one toggle at a time, but the write is the whole set, so
+   * two quick toggles can't race each other into a half-applied state.
+   */
+  function handleSetTags(task: Task, tagIds: string[], newNames: string[] = []) {
+    bumpChanges();
+    const resolved = resolveTags(newNames);
+    const next = [...new Set([...tagIds, ...resolved.ids])];
+    const previous = task.tag_ids;
+    const retag = (ids: string[]) =>
+      setLocalTasks((prev) =>
+        prev.map((t) => (t.id === task.id ? { ...t, tag_ids: ids } : t)),
+      );
+    retag(next);
+
+    startTransition(async () => {
+      try {
+        await resolved.save();
+        const res = await setTaskTags(task.id, next);
+        if (res.error) {
+          setError(res.error);
+          retag(previous);
+          resolved.undo();
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Couldn't change those tags.");
+        retag(previous);
+        resolved.undo();
+      }
+    });
+  }
+
+  function handleAddTag(name: string) {
+    bumpChanges();
+    const resolved = resolveTags([name]);
+    startTransition(async () => {
+      try {
+        await resolved.save();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Couldn't add that tag.");
+        resolved.undo();
+      }
+    });
+  }
+
+  function handleRenameTag(tagId: string, name: string) {
+    bumpChanges();
+    const previous = localTags.find((t) => t.id === tagId)?.name ?? name;
+    const setName = (n: string) =>
+      setLocalTags((prev) =>
+        prev.map((t) => (t.id === tagId ? { ...t, name: n } : t)).sort(byName),
+      );
+    setName(name);
+
+    startTransition(async () => {
+      try {
+        const res = await renameTag(tagId, name);
+        if (res.error) {
+          setError(res.error);
+          setName(previous);
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Couldn't rename that tag.");
+        setName(previous);
+      }
+    });
+  }
+
+  function handleRemoveTag(tagId: string) {
+    bumpChanges();
+    setLocalTags((prev) => prev.filter((t) => t.id !== tagId));
+    setLocalTasks((prev) =>
+      prev.map((t) =>
+        t.tag_ids.includes(tagId)
+          ? { ...t, tag_ids: t.tag_ids.filter((id) => id !== tagId) }
+          : t,
+      ),
+    );
+    if (tagFilter === tagId) setTagFilter(null);
+
+    startTransition(async () => {
+      try {
+        const res = await removeTag(tagId);
+        if (res.error) setError(res.error);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Couldn't delete that tag.");
       }
     });
   }
@@ -872,6 +1034,8 @@ export function Dashboard({
                   done={stats && key ? isDone(stats.index, task.id, key) : false}
                   goals={liveGoals}
                   goalId={task.goal_id}
+                  tags={localTags}
+                  tagIds={task.tag_ids}
                   minutes={taskMinutes(localComps, task.id)}
                   pending={!today}
                   handle={handle}
@@ -879,19 +1043,35 @@ export function Dashboard({
                   onToggle={(next) => handleToggle(task, next)}
                   onRename={(next) => handleRename(task, next)}
                   onSetGoal={(goalId) => handleSetGoal(task, goalId)}
+                  onToggleTag={(tagId) =>
+                    handleSetTags(
+                      task,
+                      task.tag_ids.includes(tagId)
+                        ? task.tag_ids.filter((id) => id !== tagId)
+                        : [...task.tag_ids, tagId],
+                    )
+                  }
+                  onCreateTag={(name) => handleSetTags(task, task.tag_ids, [name])}
                   onRemove={() => handleRemove(task)}
                 />
               )}
             </SortableList>
           );
 
-          const onceTasks = liveTasks.filter((t) => t.cadence === "once");
+          // Every list, its counts and its drag order work on what is shown.
+          const shown = tagFilter
+            ? liveTasks.filter((t) => t.tag_ids.includes(tagFilter))
+            : liveTasks;
+          const emptyBlurb = (blurb: string) =>
+            filterTag ? `Nothing tagged ${filterTag.name} here.` : blurb;
+
+          const onceTasks = shown.filter((t) => t.cadence === "once");
           const onceDone = stats
             ? onceTasks.filter((t) => isDone(stats.index, t.id, "once")).length
             : 0;
 
           const lists = TABS.map((tab) => {
-            const tasks = liveTasks.filter((t) => t.cadence === tab.cadence);
+            const tasks = shown.filter((t) => t.cadence === tab.cadence);
             const key = today ? periodKey(tab.cadence, today) : null;
             const done =
               stats && key
@@ -914,20 +1094,39 @@ export function Dashboard({
           const panels = lists.map(({ tab, tasks, key }) => (
             <div key={tab.cadence} className="px-1">
               {tasks.length === 0 ? (
-                <p className="py-2 pl-8 pr-2 text-[13px] text-faint">{tab.blurb}</p>
+                <p className="py-2 pl-8 pr-2 text-[13px] text-faint">{emptyBlurb(tab.blurb)}</p>
               ) : (
                 rows(tasks, key)
               )}
               <AddTask
                 goals={liveGoals}
-                onAdd={(title, goalId) => handleAdd(tab.cadence, title, goalId)}
+                tags={localTags}
+                filterTag={filterTag}
+                onAdd={(title, goalId, tagNames) =>
+                  handleAdd(tab.cadence, title, goalId, tagNames)
+                }
                 placeholder={`Add to ${tab.label.toLowerCase()}`}
               />
             </div>
           ));
 
+          const tagCounts = new Map<string, number>();
+          for (const t of liveTasks) {
+            for (const id of t.tag_ids) tagCounts.set(id, (tagCounts.get(id) ?? 0) + 1);
+          }
+
           return (
             <>
+              <TagBar
+                tags={localTags}
+                counts={tagCounts}
+                selected={tagFilter}
+                onSelect={setTagFilter}
+                onAdd={handleAddTag}
+                onRename={handleRenameTag}
+                onRemove={handleRemoveTag}
+              />
+
               {/*
                 Its own card rather than a third tab, so what came up today is
                 readable at the same time as the recurring lists instead of
@@ -949,14 +1148,18 @@ export function Dashboard({
                 <div className="-mx-2">
                   {onceTasks.length === 0 ? (
                     <p className="py-1 pl-8 pr-2 text-[13px] text-faint">
-                      {ONCE.blurb}
+                      {emptyBlurb(ONCE.blurb)}
                     </p>
                   ) : (
                     rows(onceTasks, "once")
                   )}
                   <AddTask
                     goals={liveGoals}
-                    onAdd={(title, goalId) => handleAdd("once", title, goalId)}
+                    tags={localTags}
+                    filterTag={filterTag}
+                    onAdd={(title, goalId, tagNames) =>
+                      handleAdd("once", title, goalId, tagNames)
+                    }
                     placeholder="Something that came up"
                   />
                 </div>

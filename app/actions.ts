@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { isAllowed } from "@/lib/allowlist";
 import { createClient } from "@/lib/supabase/server";
+import { normalizeTagName } from "@/lib/tags";
 import { TAB_BY_CADENCE, type Cadence } from "@/lib/types";
 
 type Result = { error?: string };
@@ -34,6 +35,7 @@ export async function addTask(
   // Worked out in the browser from the list already on screen, which is the
   // only place the new row's neighbours are known without a second round trip.
   sortOrder: number | null = null,
+  tagIds: string[] = [],
 ): Promise<Result> {
   const trimmed = title.trim();
   if (!trimmed) return { error: "Give the task a name." };
@@ -46,6 +48,7 @@ export async function addTask(
   if (sortOrder !== null && !Number.isFinite(sortOrder)) {
     return { error: "That position isn't a number." };
   }
+  if (!tagIds.every((t) => UUID.test(t))) return { error: "That tag id isn't valid." };
 
   const { supabase, user } = await requireUser();
   const { error } = await supabase.from("tasks").insert({
@@ -56,8 +59,15 @@ export async function addTask(
     goal_id: goalId,
     sort_order: sortOrder,
   });
-
   if (error) return { error: error.message };
+
+  if (tagIds.length > 0) {
+    const { error: tagError } = await supabase
+      .from("task_tags")
+      .insert(tagIds.map((tag_id) => ({ task_id: id, tag_id, user_id: user.id })));
+    if (tagError) return { error: tagError.message };
+  }
+
   revalidatePath("/");
   return {};
 }
@@ -238,6 +248,89 @@ export async function renameGoal(
     .from("goals")
     .update({ title: trimmed })
     .eq("id", goalId);
+
+  if (error) return { error: error.message };
+  revalidatePath("/");
+  return {};
+}
+
+/** Creates a tag under an id the browser chose, as tasks and goals are. */
+export async function addTag(id: string, name: string): Promise<Result> {
+  const normalized = normalizeTagName(name);
+  if (!normalized) return { error: "A tag is one word: letters, numbers, - or _." };
+  if (!UUID.test(id)) return { error: "That tag id isn't valid." };
+
+  const { supabase, user } = await requireUser();
+  const { error } = await supabase
+    .from("tags")
+    .insert({ id, user_id: user.id, name: normalized });
+
+  if (error) {
+    return {
+      error: error.code === "23505" ? `There's already a tag called ${normalized}.` : error.message,
+    };
+  }
+  revalidatePath("/");
+  return {};
+}
+
+/** Renames a tag everywhere at once — tasks point at its id, not its name. */
+export async function renameTag(tagId: string, name: string): Promise<Result> {
+  const normalized = normalizeTagName(name);
+  if (!normalized) return { error: "A tag is one word: letters, numbers, - or _." };
+
+  const { supabase } = await requireUser();
+  const { error } = await supabase
+    .from("tags")
+    .update({ name: normalized })
+    .eq("id", tagId);
+
+  if (error) {
+    return {
+      error: error.code === "23505" ? `There's already a tag called ${normalized}.` : error.message,
+    };
+  }
+  revalidatePath("/");
+  return {};
+}
+
+/**
+ * Deletes a tag outright and takes it off every task.
+ *
+ * The one hard delete in the app, because a tag holds no history: the tasks
+ * and every tick they ever had stay exactly as they were, minus a label.
+ */
+export async function removeTag(tagId: string): Promise<Result> {
+  const { supabase } = await requireUser();
+  const { error } = await supabase.from("tags").delete().eq("id", tagId);
+
+  if (error) return { error: error.message };
+  revalidatePath("/");
+  return {};
+}
+
+/**
+ * Sets exactly which tags a task carries. The ones to add are inserted and the
+ * rest removed, so a tag that stays on is never touched.
+ */
+export async function setTaskTags(
+  taskId: string,
+  tagIds: string[],
+): Promise<Result> {
+  if (!tagIds.every((t) => UUID.test(t))) return { error: "That tag id isn't valid." };
+
+  const { supabase, user } = await requireUser();
+  if (tagIds.length > 0) {
+    const { error } = await supabase.from("task_tags").upsert(
+      tagIds.map((tag_id) => ({ task_id: taskId, tag_id, user_id: user.id })),
+      { onConflict: "task_id,tag_id", ignoreDuplicates: true },
+    );
+    if (error) return { error: error.message };
+  }
+
+  let removal = supabase.from("task_tags").delete().eq("task_id", taskId);
+  if (tagIds.length > 0) removal = removal.not("tag_id", "in", `(${tagIds.join(",")})`);
+  const { error } = await removal;
 
   if (error) return { error: error.message };
   revalidatePath("/");

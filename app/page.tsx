@@ -3,7 +3,7 @@ import { Dashboard } from "@/components/dashboard";
 import { isAllowed } from "@/lib/allowlist";
 import { supabaseEnvOrNull } from "@/lib/supabase/env";
 import { createClient } from "@/lib/supabase/server";
-import { DEFAULT_SETTINGS, type Completion, type Goal, type Settings, type Task } from "@/lib/types";
+import { DEFAULT_SETTINGS, type Completion, type Goal, type Settings, type Tag, type Task } from "@/lib/types";
 
 // Always reflects the live rows; a cached dashboard would show stale checkboxes.
 export const dynamic = "force-dynamic";
@@ -30,10 +30,11 @@ export default async function Page() {
    * completions still belong in the history, so the charts need them to work
    * out what each day's denominator actually was.
    */
-  const [tasksRes, completionsRes, goalsRes, settingsRes] = await Promise.all([
+  const [tasksRes, completionsRes, goalsRes, settingsRes, tagsRes] = await Promise.all([
     supabase
       .from("tasks")
-      .select("id, title, cadence, goal_id, sort_order, archived_at, created_at")
+      // task_tags is embedded and flattened to tag_ids below.
+      .select("id, title, cadence, goal_id, sort_order, archived_at, created_at, task_tags(tag_id)")
       // Manual order first, creation order underneath it — see lib/order.ts,
       // whose comparator has to stay in step with these two lines.
       .order("sort_order", { ascending: true, nullsFirst: false })
@@ -51,17 +52,22 @@ export default async function Page() {
       .from("settings")
       .select("day_start_hour, timezone, review_seen_week")
       .maybeSingle(),
+    supabase
+      .from("tags")
+      .select("id, name, created_at")
+      .order("name", { ascending: true }),
   ]);
 
   // A missing row is the expected state, not an error, so only a real failure
   // is worth surfacing — the defaults cover the rest.
   const settings: Settings = settingsRes.data ?? DEFAULT_SETTINGS;
 
-  if (tasksRes.error || completionsRes.error || goalsRes.error) {
+  if (tasksRes.error || completionsRes.error || goalsRes.error || tagsRes.error) {
     const message =
       tasksRes.error?.message ??
       completionsRes.error?.message ??
-      goalsRes.error?.message;
+      goalsRes.error?.message ??
+      tagsRes.error?.message;
     return (
       <main className="mx-auto max-w-md px-6 py-24">
         <h1 className="text-[17px] font-semibold">Couldn&rsquo;t load your list</h1>
@@ -76,9 +82,13 @@ export default async function Page() {
 
   return (
     <Dashboard
-      tasks={(tasksRes.data ?? []) as Task[]}
+      tasks={(tasksRes.data ?? []).map(({ task_tags, ...task }) => ({
+        ...task,
+        tag_ids: (task_tags as { tag_id: string }[]).map((t) => t.tag_id),
+      })) as Task[]}
       completions={(completionsRes.data ?? []) as Completion[]}
       goals={(goalsRes.data ?? []) as Goal[]}
+      tags={(tagsRes.data ?? []) as Tag[]}
       settings={settings}
       email={user.email ?? ""}
     />

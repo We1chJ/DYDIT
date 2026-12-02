@@ -12,6 +12,7 @@ import {
 } from "@/lib/periods";
 import { sortOrderBetween } from "@/lib/order";
 import { createOwnerClient } from "@/lib/supabase/admin";
+import { normalizeTagName } from "@/lib/tags";
 import type { Cadence } from "@/lib/types";
 
 /*
@@ -41,6 +42,13 @@ const toList = (cadence: Cadence): List => (cadence === "once" ? "todo" : cadenc
 
 const TaskTitle = z.string().trim().min(1).max(500);
 const GoalTitle = z.string().trim().min(1).max(200);
+const TagNames = z
+  .array(z.string())
+  .max(10)
+  .describe(
+    "Tag names, e.g. [\"work\"]. Reuse existing tags from list_tasks where one fits; " +
+      "a name that doesn't exist yet is created. Lowercase single words.",
+  );
 
 type ToolResult = {
   content: { type: "text"; text: string }[];
@@ -120,6 +128,56 @@ async function requireGoal({ db, ownerId }: Owner, goalId: string) {
   if (!goal) throw new Error(`No active goal with id ${goalId}.`);
 }
 
+/**
+ * Tag names to ids, creating the ones you don't have yet.
+ *
+ * Names go through the same normaliser the app uses, so "Work" from Claude and
+ * "@work" typed in the browser land on the same tag.
+ */
+async function resolveTagNames({ db, ownerId }: Owner, raw: string[]) {
+  const names: string[] = [];
+  for (const r of raw) {
+    const name = normalizeTagName(r);
+    if (!name) {
+      throw new Error(
+        `"${r}" isn't a valid tag. Use one word: letters, numbers, - or _, up to 30 characters.`,
+      );
+    }
+    if (!names.includes(name)) names.push(name);
+  }
+  if (names.length === 0) return [];
+
+  const existing = check(
+    await db.from("tags").select("id, name").eq("user_id", ownerId).in("name", names),
+  );
+  const have = new Set((existing ?? []).map((t) => t.name));
+  const missing = names.filter((n) => !have.has(n));
+  const created = missing.length
+    ? check(
+        await db
+          .from("tags")
+          .insert(missing.map((name) => ({ user_id: ownerId, name })))
+          .select("id, name"),
+      )
+    : [];
+  return [...(existing ?? []), ...(created ?? [])];
+}
+
+/** Refuses a task id that is not one of yours, or is archived. */
+async function requireTask({ db, ownerId }: Owner, taskId: string) {
+  const task = check(
+    await db
+      .from("tasks")
+      .select("id, title")
+      .eq("user_id", ownerId)
+      .eq("id", taskId)
+      .is("archived_at", null)
+      .maybeSingle(),
+  );
+  if (!task) throw new Error(`No active task with id ${taskId}.`);
+  return task;
+}
+
 /** An update that touched nothing means the id was wrong; say so. */
 function requireOne<T>(rows: T[] | null, what: string, id: string): T {
   if (!rows?.length) throw new Error(`No active ${what} with id ${id}.`);
@@ -132,7 +190,9 @@ There are three lists: "todo" (one-off tasks that stay ticked once done), "daily
 
 Goals are long-term aims. They are never ticked; tasks link to them and their progress comes from those tasks.
 
-Always call list_tasks first to get ids, and refer to tasks and goals by id. Removing a task or goal archives it and keeps its history; there is no hard delete.`;
+Tags group tasks across all three lists (e.g. "work", "home", "health") and are what the user filters the app by. A task can have several. Whenever you add a task, look at the tags list_tasks returns and give it the ones it semantically belongs to — reuse an existing tag whenever one fits, and only invent a new tag when nothing does. Tags are lowercase single words. Use set_task_tags to retag or organise existing tasks.
+
+Always call list_tasks first to get ids, and refer to tasks, goals and tags by id. Removing a task or goal archives it and keeps its history. Deleting a tag removes it outright and takes it off every task; the tasks themselves are untouched.`;
 
 /** A fresh server per request — the route is stateless, as Vercel needs. */
 export function buildServer() {
@@ -147,7 +207,8 @@ export function buildServer() {
       title: "List tasks",
       description:
         "Every active task in the todo, daily and weekly lists, in the order shown in the app, " +
-        "with whether each is done for the current period. Also returns active goals. " +
+        "with whether each is done for the current period and its tags. Also returns active goals " +
+        "and every tag with how many active tasks carry it. " +
         "Call this first: the other tools take ids from here.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
@@ -159,10 +220,10 @@ export function buildServer() {
         const dayKey = toDayKey(clock.today);
         const weekKey = isoWeekKey(clock.today);
 
-        const [tasks, goals, done] = await Promise.all([
+        const [tasks, goals, done, tags] = await Promise.all([
           db
             .from("tasks")
-            .select("id, title, cadence, goal_id")
+            .select("id, title, cadence, goal_id, task_tags(tag_id)")
             .eq("user_id", ownerId)
             .is("archived_at", null)
             // Same order as app/page.tsx, so "the third one" means the same thing.
@@ -182,19 +243,30 @@ export function buildServer() {
             .eq("user_id", ownerId)
             .in("period_key", [dayKey, weekKey, "once"])
             .then(check),
+          db
+            .from("tags")
+            .select("id, name")
+            .eq("user_id", ownerId)
+            .order("name", { ascending: true })
+            .then(check),
         ]);
 
         const ticked = new Set((done ?? []).map((c) => `${c.task_id}|${c.period_key}`));
         const goalTitle = new Map((goals ?? []).map((g) => [g.id, g.title]));
+        const tagName = new Map((tags ?? []).map((t) => [t.id, t.name]));
+        const tagCount = new Map<string, number>();
         const lists: Record<List, unknown[]> = { todo: [], daily: [], weekly: [] };
         for (const t of tasks ?? []) {
           const cadence = t.cadence as Cadence;
+          const tagIds = (t.task_tags as { tag_id: string }[]).map((x) => x.tag_id);
+          for (const id of tagIds) tagCount.set(id, (tagCount.get(id) ?? 0) + 1);
           lists[toList(cadence)].push({
             id: t.id,
             title: t.title,
             done: ticked.has(`${t.id}|${periodKey(cadence, clock.today)}`),
             goal: t.goal_id ? (goalTitle.get(t.goal_id) ?? null) : null,
             goal_id: t.goal_id,
+            tags: tagIds.map((id) => tagName.get(id)).filter(Boolean),
           });
         }
 
@@ -205,6 +277,7 @@ export function buildServer() {
           timezone: clock.timezone,
           ...lists,
           goals: goals ?? [],
+          tags: (tags ?? []).map((t) => ({ ...t, tasks: tagCount.get(t.id) ?? 0 })),
         };
       }),
   );
@@ -215,18 +288,21 @@ export function buildServer() {
       title: "Add task",
       description:
         'Add a task to the bottom of a list. "todo" is the plain to-do list and the default; ' +
-        '"daily" and "weekly" are recurring. Optionally link it to a goal by id.',
+        '"daily" and "weekly" are recurring. Optionally link it to a goal by id. ' +
+        "Tag it with the existing tags it belongs to (see list_tasks); new names are created.",
       inputSchema: z.object({
         title: TaskTitle,
         list: z.enum(LISTS).default("todo"),
         goal_id: z.uuid().nullable().optional(),
+        tags: TagNames.optional(),
       }),
     },
-    ({ title, list, goal_id }) =>
+    ({ title, list, goal_id, tags }) =>
       run(async (owner) => {
         const { db, ownerId } = owner;
         const cadence = toCadence(list);
         if (goal_id) await requireGoal(owner, goal_id);
+        const tagRows = await resolveTagNames(owner, tags ?? []);
 
         // The foot of its list, as the dashboard places a new row — see lib/order.ts.
         const last = check(
@@ -254,7 +330,14 @@ export function buildServer() {
             .select("id, title")
             .single(),
         );
-        return { added: { ...task, list } };
+        if (tagRows.length) {
+          check(
+            await db.from("task_tags").insert(
+              tagRows.map((t) => ({ task_id: task!.id, tag_id: t.id, user_id: ownerId })),
+            ),
+          );
+        }
+        return { added: { ...task, list, tags: tagRows.map((t) => t.name) } };
       }),
   );
 
@@ -386,6 +469,92 @@ export function buildServer() {
         );
         requireOne(rows, "task", task_id);
         return { task_id, goal_id };
+      }),
+  );
+
+  server.registerTool(
+    "set_task_tags",
+    {
+      title: "Set a task's tags",
+      description:
+        "Replace a task's tags with exactly these names. Pass [] to clear them. Existing tags " +
+        "are reused; new names are created. Use it to organise tasks into groups.",
+      inputSchema: z.object({ task_id: z.uuid(), tags: TagNames }),
+      annotations: { idempotentHint: true },
+    },
+    ({ task_id, tags }) =>
+      run(async (owner) => {
+        const { db, ownerId } = owner;
+        const task = await requireTask(owner, task_id);
+        const tagRows = await resolveTagNames(owner, tags);
+        const ids = tagRows.map((t) => t.id);
+
+        if (ids.length) {
+          check(
+            await db.from("task_tags").upsert(
+              ids.map((tag_id) => ({ task_id, tag_id, user_id: ownerId })),
+              { onConflict: "task_id,tag_id", ignoreDuplicates: true },
+            ),
+          );
+        }
+        let removal = db
+          .from("task_tags")
+          .delete()
+          .eq("user_id", ownerId)
+          .eq("task_id", task_id);
+        if (ids.length) removal = removal.not("tag_id", "in", `(${ids.join(",")})`);
+        check(await removal);
+
+        return { task: task.title, tags: tagRows.map((t) => t.name) };
+      }),
+  );
+
+  server.registerTool(
+    "rename_tag",
+    {
+      title: "Rename tag",
+      description: "Rename a tag everywhere it is used. Fails if a tag with the new name exists.",
+      inputSchema: z.object({ tag_id: z.uuid(), name: z.string() }),
+      annotations: { idempotentHint: true },
+    },
+    ({ tag_id, name }) =>
+      run(async ({ db, ownerId }) => {
+        const normalized = normalizeTagName(name);
+        if (!normalized) throw new Error(`"${name}" isn't a valid tag name.`);
+        const rows = check(
+          await db
+            .from("tags")
+            .update({ name: normalized })
+            .eq("user_id", ownerId)
+            .eq("id", tag_id)
+            .select("id"),
+        );
+        if (!rows?.length) throw new Error(`No tag with id ${tag_id}.`);
+        return { renamed: { id: tag_id, name: normalized } };
+      }),
+  );
+
+  server.registerTool(
+    "delete_tag",
+    {
+      title: "Delete tag",
+      description:
+        "Delete a tag and take it off every task. The tasks and their history are untouched.",
+      inputSchema: z.object({ tag_id: z.uuid() }),
+      annotations: { destructiveHint: true },
+    },
+    ({ tag_id }) =>
+      run(async ({ db, ownerId }) => {
+        const rows = check(
+          await db
+            .from("tags")
+            .delete()
+            .eq("user_id", ownerId)
+            .eq("id", tag_id)
+            .select("id, name"),
+        );
+        if (!rows?.length) throw new Error(`No tag with id ${tag_id}.`);
+        return { deleted: rows[0] };
       }),
   );
 
