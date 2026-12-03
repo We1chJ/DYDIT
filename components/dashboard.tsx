@@ -29,7 +29,6 @@ import {
   setTaskTags,
 } from "@/app/actions";
 import { AddTask } from "@/components/add-task";
-import { FocusCard } from "@/components/focus-card";
 import { GoalRows } from "@/components/goal-rows";
 import { Heatmap } from "@/components/heatmap";
 import { Logo } from "@/components/logo";
@@ -45,7 +44,6 @@ import { WeeklyReview } from "@/components/weekly-review";
 import { TodayDonut } from "@/components/today-donut";
 import { TimeCurve } from "@/components/time-curve";
 import { TrendChart } from "@/components/trend-chart";
-import { focusList } from "@/lib/focus";
 import { newId } from "@/lib/ids";
 import { formatWeekRange, lastCompleteWeek, review as buildReview } from "@/lib/review";
 import { compareTasks, orderForMove, sortOrderBetween } from "@/lib/order";
@@ -336,17 +334,6 @@ export function Dashboard({
   const liveGoals = useMemo(
     () => localGoals.filter((g) => !g.archived_at),
     [localGoals],
-  );
-
-  /*
-   * Recomputed from the live mirrors rather than the server props, so ticking
-   * something off the card makes it leave the card immediately — the list is
-   * about what is outstanding, and a suggestion that lingers after you have
-   * done it stops being one.
-   */
-  const focus = useMemo(
-    () => (today ? focusList(liveTasks, localComps, today) : []),
-    [liveTasks, localComps, today],
   );
 
   /*
@@ -941,16 +928,7 @@ export function Dashboard({
         </section>
       ) : null}
 
-      <section className="mt-6">
-        <FocusCard
-          items={focus}
-          pending={!today}
-          stagger={changes === 0}
-          onToggle={(item) => handleToggle(item.task, true)}
-        />
-      </section>
-
-      <section className="mt-3 space-y-3">
+      <section className="mt-6 space-y-3">
         {stats ? (
           <StatStrip
             stats={[
