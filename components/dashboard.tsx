@@ -37,6 +37,7 @@ import { ReviewBanner } from "@/components/review-banner";
 import { SortableList } from "@/components/sortable-list";
 import { StatStrip } from "@/components/stat-strip";
 import { TagBar } from "@/components/tag-bar";
+import { TagFolder } from "@/components/tag-folder";
 import { TaskRow } from "@/components/task-row";
 import { TaskTabs, type TabMeta } from "@/components/task-tabs";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -103,6 +104,41 @@ const OPTIMISTIC = "optimistic-";
 function subscribeToClock(onChange: () => void) {
   const id = setInterval(onChange, 60_000);
   return () => clearInterval(id);
+}
+
+/*
+ * Which tag folders are folded, per browser. Kept in localStorage because it is
+ * a way of looking, not something worth syncing — and read through an external
+ * store so the server and the first client render agree (everything open), then
+ * the remembered state lands without a mismatch.
+ */
+const FOLDED_KEY = "dydit:folded-folders";
+const FOLDED_EVENT = "dydit:folded";
+
+function subscribeToFolded(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(FOLDED_EVENT, onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(FOLDED_EVENT, onChange);
+  };
+}
+
+function readFolded(): string {
+  try {
+    return localStorage.getItem(FOLDED_KEY) ?? "[]";
+  } catch {
+    return "[]";
+  }
+}
+
+function writeFolded(keys: string[]) {
+  try {
+    localStorage.setItem(FOLDED_KEY, JSON.stringify(keys));
+  } catch {
+    // Private mode or blocked storage: folding still works until reload.
+  }
+  window.dispatchEvent(new Event(FOLDED_EVENT));
 }
 
 type DashboardProps = {
@@ -208,6 +244,21 @@ export function Dashboard({
    */
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const filterTag = localTags.find((t) => t.id === tagFilter) ?? null;
+
+  const foldedRaw = useSyncExternalStore(subscribeToFolded, readFolded, () => "[]");
+  const folded = useMemo(() => {
+    try {
+      return new Set<string>(JSON.parse(foldedRaw));
+    } catch {
+      return new Set<string>();
+    }
+  }, [foldedRaw]);
+  function toggleFolder(key: string) {
+    const next = new Set(folded);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    writeFolded([...next]);
+  }
 
   const [error, setError] = useState<string | null>(null);
   const [, startTransition] = useTransition();
@@ -1065,6 +1116,46 @@ export function Dashboard({
           const emptyBlurb = (blurb: string) =>
             filterTag ? `Nothing tagged ${filterTag.name} here.` : blurb;
 
+          /*
+           * The All view splits each list into one folder per tag, untagged
+           * last. A task with two tags sits in both folders — it is the same
+           * row, so ticking it in one ticks it in the other. Dragging reorders
+           * within a folder, between the neighbours you can see there.
+           */
+          const grouped = (list: Task[], key: string | null, listKey: string) => {
+            if (tagFilter || localTags.length === 0) return rows(list, key);
+            const doneIn = (tasks: Task[]) =>
+              stats && key ? tasks.filter((t) => isDone(stats.index, t.id, key)).length : 0;
+            const folders = [
+              ...localTags.map((tag) => ({
+                id: tag.id,
+                label: tag.name,
+                tasks: list.filter((t) => t.tag_ids.includes(tag.id)),
+              })),
+              {
+                id: "untagged",
+                label: "untagged",
+                tasks: list.filter((t) => t.tag_ids.length === 0),
+              },
+            ].filter((f) => f.tasks.length > 0);
+
+            return folders.map((f) => {
+              const foldKey = `${listKey}:${f.id}`;
+              return (
+                <TagFolder
+                  key={f.id}
+                  label={f.label}
+                  done={doneIn(f.tasks)}
+                  total={f.tasks.length}
+                  open={!folded.has(foldKey)}
+                  onToggle={() => toggleFolder(foldKey)}
+                >
+                  {rows(f.tasks, key)}
+                </TagFolder>
+              );
+            });
+          };
+
           const onceTasks = shown.filter((t) => t.cadence === "once");
           const onceDone = stats
             ? onceTasks.filter((t) => isDone(stats.index, t.id, "once")).length
@@ -1096,7 +1187,7 @@ export function Dashboard({
               {tasks.length === 0 ? (
                 <p className="py-2 pl-8 pr-2 text-[13px] text-faint">{emptyBlurb(tab.blurb)}</p>
               ) : (
-                rows(tasks, key)
+                grouped(tasks, key, tab.cadence)
               )}
               <AddTask
                 goals={liveGoals}
@@ -1151,7 +1242,7 @@ export function Dashboard({
                       {emptyBlurb(ONCE.blurb)}
                     </p>
                   ) : (
-                    rows(onceTasks, "once")
+                    grouped(onceTasks, "once", "once")
                   )}
                   <AddTask
                     goals={liveGoals}
