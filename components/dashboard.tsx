@@ -32,6 +32,7 @@ import { AddTask } from "@/components/add-task";
 import { GoalRows } from "@/components/goal-rows";
 import { Heatmap } from "@/components/heatmap";
 import { Logo } from "@/components/logo";
+import { Reminder } from "@/components/reminder";
 import { ReviewBanner } from "@/components/review-banner";
 import { SortableList } from "@/components/sortable-list";
 import { StatStrip } from "@/components/stat-strip";
@@ -818,6 +819,21 @@ export function Dashboard({
     ? verdict(stats.todayStat.done, stats.todayStat.total)
     : null;
 
+  // What the evening reminder would list: today's daily tasks not yet ticked.
+  const pendingDaily = useMemo(() => {
+    if (!stats || !today) return null;
+    const key = periodKey("daily", today);
+    return liveTasks
+      .filter((t) => t.cadence === "daily" && !isDone(stats.index, t.id, key))
+      .sort(compareTasks)
+      .map((t) => t.title);
+  }, [stats, today, liveTasks]);
+
+  const refreshForReminder = useCallback(
+    () => startSync(() => router.refresh()),
+    [router],
+  );
+
   return (
     <>
       {reviewOpen && weekReview ? (
@@ -880,6 +896,12 @@ export function Dashboard({
             />
             Review
           </button>
+          <Reminder
+            pending={pendingDaily}
+            todayKey={todayKey}
+            dayStartHour={dayStartHour}
+            onRefresh={refreshForReminder}
+          />
           <ThemeToggle />
           <form action="/auth/signout" method="post">
             <button
